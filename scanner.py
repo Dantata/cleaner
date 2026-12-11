@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 WordPress scanner - JSON-first rewrite of cleaner.py.
-Built incrementally, one check at a time. Currently implemented: plugin verification.
+Read-only check suite (cleaner.py `-t check`), one JSON record per check.
+Exit code: 0 all ok, 1 a check found a mismatch, 2 a check had an error.
 """
 
 import argparse
@@ -9,8 +10,10 @@ import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
+from datetime import datetime
 
 
 def _text(value):
@@ -49,8 +52,9 @@ def run_command(command, timeout=600):
 
 
 def _wp_command(wp_bin, wp_path, *args):
-    """Build a wp-cli argument list. wp_bin may contain arguments, e.g. "php wp-cli.phar"."""
-    return shlex.split(wp_bin) + list(args) + [f"--path={wp_path}"]
+    """Build a wp-cli argument list. wp_bin may contain arguments, e.g. "php wp-cli.phar".
+    Plugins and themes of the inspected site are never loaded."""
+    return shlex.split(wp_bin) + list(args) + ["--skip-plugins", "--skip-themes", f"--path={wp_path}"]
 
 
 def _list_plugins(wp_path, wp_bin):
@@ -58,8 +62,7 @@ def _list_plugins(wp_path, wp_bin):
     `plugin list` includes must-use plugins, but verify-checksums and
     `plugin install` only handle wp-content/plugins."""
     result = run_command(_wp_command(
-        wp_bin, wp_path, "plugin", "list", "--fields=name,status", "--format=json",
-        "--skip-plugins", "--skip-themes"))
+        wp_bin, wp_path, "plugin", "list", "--fields=name,status", "--format=json"))
     regular, special = [], []
     try:
         for item in json.loads(result["stdout"] or "[]"):
@@ -142,8 +145,7 @@ def _find_json_array(text):
 def verify_plugins(wp_path, wp_bin="wp"):
     """Run `wp plugin verify-checksums --all` and return a structured result."""
     command = _wp_command(
-        wp_bin, wp_path, "plugin", "verify-checksums", "--all",
-        "--skip-plugins", "--skip-themes", "--format=json")
+        wp_bin, wp_path, "plugin", "verify-checksums", "--all", "--format=json")
     result = run_command(command)
     combined = _clean_cli_text(result["stdout"] + result["stderr"])
 
@@ -244,14 +246,12 @@ NOT_ON_WPORG_RE = re.compile(r"Plugin not found|plugin could not be found", re.I
 def reinstall_plugin(wp_path, plugin_name, wp_bin="wp"):
     """Reinstall one plugin with --force. Returns a structured result."""
     result = run_command(_wp_command(
-        wp_bin, wp_path, "plugin", "install", plugin_name, "--force",
-        "--skip-plugins", "--skip-themes"))
+        wp_bin, wp_path, "plugin", "install", plugin_name, "--force"))
     combined = _clean_cli_text(result["stdout"] + result["stderr"])
 
     if result["returncode"] == 0:
         version_result = run_command(_wp_command(
-            wp_bin, wp_path, "plugin", "get", plugin_name, "--field=version",
-            "--skip-plugins", "--skip-themes"))
+            wp_bin, wp_path, "plugin", "get", plugin_name, "--field=version"))
         version = version_result["stdout"].strip() or "unknown"
         return {"plugin": plugin_name, "status": "success", "version": version}
 
@@ -289,18 +289,287 @@ def reinstall_plugins(wp_path, wp_bin="wp"):
     }
 
 
+# --- check suite ----------------------------------------------------------
+#
+# Ports of cleaner.py's `-t check` functions. Statuses: "ok", "mismatch"
+# (something to review) and "error" (the check itself failed). Purely
+# informational checks (versions, lists) are "ok" unless they fail.
+#
+# NOT confirmed against a real site yet (written from memory of WP-CLI, please
+# compare with a real run): the "Warning:/Success:/Error:" texts of
+# `core verify-checksums`, the output of `config path` and `plugin path`, and
+# the output of `user session list` for a user without sessions.
+
+def _failure(result):
+    return (f"{result['command']} failed (exit {result['returncode']}): "
+            f"{_clean_cli_text(result['stderr'])}")
+
+
+def _record(name, errors=None, mismatch=False, **data):
+    errors = errors or []
+    status = "error" if errors else "mismatch" if mismatch else "ok"
+    return {"name": name, "status": status, **data, "errors": errors}
+
+
+def _wp_json(wp_bin, wp_path, *args):
+    """Run a wp-cli list command with --format=json. Returns (list of dicts, error)."""
+    result = run_command(_wp_command(wp_bin, wp_path, *args, "--format=json"))
+    if result["returncode"] != 0:
+        return None, _failure(result)
+    data, raw, parse_failed = _find_json_array(result["stdout"])
+    if raw is None and (parse_failed or result["stdout"].strip()):
+        return None, f"Could not parse JSON output of: {result['command']}"
+    return data, None
+
+
+def _wp_path_output(wp_bin, wp_path, *args):
+    """Run a wp-cli command that prints one path. Returns (path, error)."""
+    result = run_command(_wp_command(wp_bin, wp_path, *args))
+    lines = result["stdout"].strip().splitlines()
+    if result["returncode"] != 0 or not lines:
+        return None, _failure(result)
+    return lines[-1].strip(), None
+
+
+def _describe_entries(directory, names):
+    """Name, type, ctime and size of directory entries, oldest ctime first."""
+    entries = []
+    for name in names:
+        try:
+            st = os.lstat(os.path.join(directory, name))
+        except OSError:
+            continue  # vanished while scanning
+        kind = "dir" if stat.S_ISDIR(st.st_mode) else "link" if stat.S_ISLNK(st.st_mode) else "file"
+        entries.append({
+            "name": name,
+            "type": kind,
+            "ctime": datetime.fromtimestamp(st.st_ctime).isoformat(timespec="seconds"),
+            "size": st.st_size,
+        })
+    return sorted(entries, key=lambda e: (e["ctime"], e["name"]))
+
+
+def _grep_file(path, regex):
+    """Matching lines of a text file: [{"file", "line", "text"}]."""
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return [{"file": path, "line": n, "text": line.strip()}
+                for n, line in enumerate(f, 1) if regex.search(line)]
+
+
+MAX_SCAN_BYTES = 5 * 1024 * 1024
+
+
+def _grep_php_tree(root, regex):
+    """Matching lines in *.php files below root (bytes regex): [{"file", "line"}]."""
+    hits = []
+    for folder, _dirs, files in os.walk(root):
+        for filename in files:
+            if not filename.endswith(".php"):
+                continue
+            path = os.path.join(folder, filename)
+            try:
+                if os.path.getsize(path) > MAX_SCAN_BYTES:
+                    continue
+                with open(path, "rb") as f:
+                    data = f.read()
+            except OSError:
+                continue
+            hits += [{"file": os.path.relpath(path, root), "line": n}
+                     for n, line in enumerate(data.splitlines(), 1) if regex.search(line)]
+    return hits
+
+
+def check_wp_version(wp_path, wp_bin="wp"):
+    result = run_command(_wp_command(wp_bin, wp_path, "core", "version", "--extra"))
+    if result["returncode"] != 0:
+        return _record("wp_version", [_failure(result)])
+    details = {}
+    for line in result["stdout"].splitlines():
+        key, sep, value = line.partition(":")
+        if sep:
+            details[key.strip()] = value.strip()
+    version = details.get("WordPress version")
+    return _record("wp_version", [] if version else ["Could not find the WordPress version in the output"],
+                   version=version, language=details.get("Package language"), details=details)
+
+
+CONFIG_AUTO_UPDATE_RE = re.compile(r"^\s*define\s*\(.*WP_AUTO_UPDATE_")
+# cleaner.py used the pattern "add_filter-*auto_update_plugin", which does not
+# match real code. This matches add_filter('auto_update_plugin' / theme / core.
+AUTO_UPDATE_FILTER_RE = re.compile(rb"add_filter\s*\(\s*['\"]auto_update_(plugin|theme|core)")
+
+
+def check_auto_updates(wp_path, wp_bin="wp"):
+    """Informational: where automatic updates are configured or overridden."""
+    errors = []
+    options, err = _wp_json(wp_bin, wp_path, "option", "list", "--search=auto_update_core*")
+    errors += [err] if err else []
+
+    config_path, err = _wp_path_output(wp_bin, wp_path, "config", "path")
+    config_defines = []
+    if err:
+        errors.append(err)
+    else:
+        config_defines = _grep_file(config_path, CONFIG_AUTO_UPDATE_RE)
+
+    plugins_dir, err = _wp_path_output(wp_bin, wp_path, "plugin", "path")
+    code_filters = []
+    if err:
+        errors.append(err)
+    else:
+        code_filters = _grep_php_tree(os.path.dirname(plugins_dir), AUTO_UPDATE_FILTER_RE)
+
+    return _record("auto_updates", errors, options=options or [],
+                   config_defines=config_defines, code_filters=code_filters)
+
+
+CORE_FILE_WARNING_RE = re.compile(r"^Warning: (?P<message>File [^:]+): (?P<file>.+)$", re.MULTILINE)
+
+
+def verify_core(wp_path, wp_bin="wp"):
+    result = run_command(_wp_command(wp_bin, wp_path, "core", "verify-checksums"))
+    combined = _clean_cli_text(result["stdout"] + result["stderr"])
+
+    files = [m.groupdict() for m in CORE_FILE_WARNING_RE.finditer(combined)]
+    success = "verifies against checksums" in combined
+    failed = "doesn't verify against checksums" in combined
+    errors = [e for e in ERROR_RE.findall(combined) if "doesn't verify against checksums" not in e]
+
+    if result["returncode"] is None:
+        errors.append("wp-cli timed out")
+    elif not (success or failed or files or errors):
+        errors.append(f"No verification result in wp-cli output (exit code {result['returncode']})")
+
+    return _record("verify_core", errors, mismatch=bool(files) or failed, files=files)
+
+
+def check_plugins(wp_path, wp_bin="wp"):
+    data, err = _wp_json(wp_bin, wp_path, "plugin", "list", "--fields=name,status,update,version")
+    return _record("plugins", [err] if err else [], plugins=data or [])
+
+
+def check_themes(wp_path, wp_bin="wp"):
+    data, err = _wp_json(wp_bin, wp_path, "theme", "list", "--fields=name,status,update,version")
+    return _record("themes", [err] if err else [], themes=data or [])
+
+
+def check_users(wp_path, wp_bin="wp"):
+    data, err = _wp_json(wp_bin, wp_path, "user", "list", "--role=administrator",
+                         "--fields=ID,user_login,user_email,user_registered")
+    return _record("users", [err] if err else [], administrators=data or [])
+
+
+def check_admin_sessions(wp_path, wp_bin="wp"):
+    admins, err = _wp_json(wp_bin, wp_path, "user", "list", "--role=administrator", "--fields=ID,user_login")
+    if err:
+        return _record("admin_sessions", [err], administrators=[])
+    result = []
+    for admin in sorted(admins, key=lambda a: int(a["ID"])):
+        sessions, err = _wp_json(wp_bin, wp_path, "user", "session", "list", str(admin["ID"]))
+        entry = {"ID": admin["ID"], "user_login": admin.get("user_login"), "sessions": sessions or []}
+        if err:
+            entry["sessions_error"] = err
+        result.append(entry)
+    return _record("admin_sessions", administrators=result)
+
+
+DISALLOW_FILE_MODS_RE = re.compile(
+    r"^\s*define\s*\(\s*['\"]DISALLOW_FILE_MODS['\"]\s*,\s*(?P<value>[^)]+?)\s*\)", re.MULTILINE)
+
+
+def check_disallow_file_mods(wp_path, wp_bin="wp"):
+    """DISALLOW_FILE_MODS=true disables updates and installs in the Dashboard."""
+    config_path, err = _wp_path_output(wp_bin, wp_path, "config", "path")
+    if err:
+        return _record("disallow_file_mods", [err])
+    with open(config_path, encoding="utf-8", errors="replace") as f:
+        match = DISALLOW_FILE_MODS_RE.search(f.read())  # PHP: the first define wins
+    value = match.group("value") if match else None
+    return _record("disallow_file_mods", mismatch=value is not None and value.lower() in ("true", "1"),
+                   defined=match is not None, value=value, config_path=config_path)
+
+
+def check_non_plugins(wp_path, wp_bin="wp"):
+    """Files and directories in the plugins directory that `wp plugin list` does not know."""
+    plugins_dir, err = _wp_path_output(wp_bin, wp_path, "plugin", "path")
+    if err:
+        return _record("non_plugins", [err])
+    registered, _must_use, list_result = _list_plugins(wp_path, wp_bin)
+    if list_result["returncode"] != 0:
+        return _record("non_plugins", [_failure(list_result)])
+    known = set(registered)
+    # A single-file plugin "hello.php" is listed by wp-cli as "hello".
+    unknown = [n for n in os.listdir(plugins_dir)
+               if n != "index.php" and n not in known and (n[:-4] if n.endswith(".php") else n) not in known]
+    return _record("non_plugins", mismatch=bool(unknown), plugins_dir=plugins_dir,
+                   items=_describe_entries(plugins_dir, unknown))
+
+
+WP_STANDARD_ROOT_FILES = {
+    "index.php", "license.txt", "readme.html", "wp-activate.php",
+    "wp-admin", "wp-blog-header.php", "wp-comments-post.php",
+    "wp-config-sample.php", "wp-content", "wp-cron.php",
+    "wp-includes", "wp-links-opml.php", "wp-load.php",
+    "wp-login.php", "wp-mail.php", "wp-settings.php",
+    "wp-signup.php", "wp-trackback.php", "xmlrpc.php",
+    "php.ini", ".htaccess", ".htpasswd", "missing.html",
+    "favicon.ico", "cgi-bin", "wp-config.php", ".user.ini", ".ftpaccess",
+}
+
+
+def check_non_wp_files(wp_path, wp_bin="wp"):
+    """Files and directories in the site root that are not part of WordPress."""
+    unknown = [n for n in os.listdir(wp_path) if n not in WP_STANDARD_ROOT_FILES]
+    return _record("non_wp_files", mismatch=bool(unknown), items=_describe_entries(wp_path, unknown))
+
+
+# Same order as cleaner.py's `-t check`.
+CHECKS = {
+    "wp_version": check_wp_version,
+    "auto_updates": check_auto_updates,
+    "verify_core": verify_core,
+    "verify_plugins": verify_plugins,
+    "plugins": check_plugins,
+    "themes": check_themes,
+    "users": check_users,
+    "admin_sessions": check_admin_sessions,
+    "disallow_file_mods": check_disallow_file_mods,
+    "non_plugins": check_non_plugins,
+    "non_wp_files": check_non_wp_files,
+}
+EXIT_CODES = {"ok": 0, "mismatch": 1, "error": 2}
+
+
+def run_checks(names, wp_path, wp_bin):
+    results = []
+    for name in names:
+        try:
+            results.append(CHECKS[name](wp_path, wp_bin))
+        except Exception as e:  # one broken check must not hide the others
+            results.append(_record(name, [f"{type(e).__name__}: {e}"]))
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description="WordPress scanner - JSON output")
     parser.add_argument("-p", "--path", default=os.getcwd(), help="Path to the WordPress installation")
     parser.add_argument("--wp-bin", default="wp", help="wp-cli binary/command to use")
+    parser.add_argument("-c", "--check", default="all",
+                        help="Comma separated checks to run, or all. Available: " + ", ".join(CHECKS))
     args = parser.parse_args()
 
-    report = {
-        "path": args.path,
-        "results": [verify_plugins(args.path, args.wp_bin)],
-    }
-    print(json.dumps(report, indent=2))
-    return 0
+    names = list(CHECKS) if args.check == "all" else [n.strip() for n in args.check.split(",") if n.strip()]
+    unknown = [n for n in names if n not in CHECKS]
+    if unknown:
+        parser.error(f"unknown check(s): {', '.join(unknown)}. Available: {', '.join(CHECKS)}")
+    wp_path = os.path.abspath(args.path)
+    if not os.path.isdir(wp_path):
+        parser.error(f"not a directory: {wp_path}")
+
+    results = run_checks(names, wp_path, args.wp_bin)
+    status = max((r["status"] for r in results), key=EXIT_CODES.get, default="ok")
+    print(json.dumps({"path": wp_path, "status": status, "results": results}, indent=2))
+    return EXIT_CODES[status]
 
 
 if __name__ == "__main__":
