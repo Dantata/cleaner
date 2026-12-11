@@ -54,11 +54,20 @@ def _wp_command(wp_bin, wp_path, *args):
 
 
 def _list_plugins(wp_path, wp_bin):
-    """Return (plugin names, run_command result)."""
+    """Return (regular plugin names, must-use/drop-in names, run_command result).
+    `plugin list` includes must-use plugins, but verify-checksums and
+    `plugin install` only handle wp-content/plugins."""
     result = run_command(_wp_command(
-        wp_bin, wp_path, "plugin", "list", "--field=name", "--skip-plugins", "--skip-themes"))
-    names = [p.strip() for p in result["stdout"].splitlines() if p.strip()]
-    return names, result
+        wp_bin, wp_path, "plugin", "list", "--fields=name,status", "--format=json",
+        "--skip-plugins", "--skip-themes"))
+    regular, special = [], []
+    try:
+        for item in json.loads(result["stdout"] or "[]"):
+            (special if item["status"] in ("must-use", "dropin") else regular).append(item["name"])
+    except (json.JSONDecodeError, KeyError, TypeError):
+        result = {**result, "returncode": result["returncode"] or 1,
+                  "stderr": result["stderr"] + "\nCould not parse plugin list JSON"}
+    return regular, special, result
 
 
 # --- plugin verification -------------------------------------------------
@@ -184,7 +193,7 @@ def verify_plugins(wp_path, wp_bin="wp"):
     failed_plugins = sorted({m["plugin_name"] for m in mismatches if m.get("plugin_name")})
     skipped_names = {p["plugin"] for p in skipped_plugins}
 
-    all_plugins, list_result = _list_plugins(wp_path, wp_bin)
+    all_plugins, must_use_plugins, list_result = _list_plugins(wp_path, wp_bin)
     if list_result["returncode"] != 0:
         errors.append(f"plugin list failed: {_clean_cli_text(list_result['stderr'])}")
     verified_plugins = [p for p in all_plugins if p not in skipped_names and p not in failed_plugins]
@@ -207,6 +216,8 @@ def verify_plugins(wp_path, wp_bin="wp"):
         "failed": failed_count,
         "failed_plugins": failed_plugins,
         "verified_plugins": verified_plugins,
+        # Not covered by verify-checksums, so not verified. Check them by hand.
+        "unverified_must_use_plugins": must_use_plugins,
         "mismatches": mismatches,
         "errors": errors,
     }
@@ -222,7 +233,7 @@ def verify_plugins(wp_path, wp_bin="wp"):
 # three outcomes instead of the original's "updated to X (was Y)" text.
 #
 # Confirmed against a real run: `wp plugin install _patchstack --force` on a
-# leftover/renamed plugin directory (not a real wp.org slug) produced:
+# plugin that is not a wp.org slug (likely a must-use plugin, see _list_plugins) produced:
 #   Warning: _patchstack: Plugin not found.
 #   Warning: The '_patchstack' plugin could not be found.
 #   Error: No plugins installed.
@@ -252,7 +263,7 @@ def reinstall_plugin(wp_path, plugin_name, wp_bin="wp"):
 
 def reinstall_plugins(wp_path, wp_bin="wp"):
     """Reinstall every installed plugin, one wp-cli call each."""
-    plugin_list, list_result = _list_plugins(wp_path, wp_bin)
+    plugin_list, _must_use, list_result = _list_plugins(wp_path, wp_bin)
     if list_result["returncode"] != 0:
         return {
             "name": "reinstall_plugins",
