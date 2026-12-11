@@ -4,12 +4,24 @@ import sys
 import os
 import logging
 import argparse
+import atexit
+import hashlib
+import shlex
+import shutil
 import tempfile # php_malware_scanner
 import subprocess
+import time
+from datetime import datetime
 from functools import lru_cache # for WPCLI_PATH
 
 
 WPCLI_PATH = None  # Module-level variable
+WP_PATH = "."  # WordPress path, set in setup_environment()
+WPCLI_URL = "https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar"
+# Pinned commit of scr34m/php-malware-scanner (reviewed state). Update on purpose.
+MALWARE_SCANNER_COMMIT = "b9e58242e7f51791991993654cfe0a84a78f33f0"
+# run_command() raises these only with continue_on_error=False
+CMD_ERRORS = (subprocess.CalledProcessError, subprocess.TimeoutExpired)
 
 def setup_logging(verbose):
     """Logging"""
@@ -86,79 +98,73 @@ def run_command(command: str,
         logging.error(f"Command timed out after {timeout}s: {command}")
         raise
 
+def is_wp_cli(wpcli_path):
+    """ Return True when the given file runs as WP-CLI """
+    try:
+        result = run_command(f"{wpcli_path} --version",
+                             silent=True,
+                             timeout=10,
+                             continue_on_error=False)
+    except CMD_ERRORS:
+        return False
+    return "WP-CLI" in result
+
+def download_file(url, out):
+    """ Download url to out using GET, curl or wget. Returns True on success. """
+    url, out = shlex.quote(url), shlex.quote(out)
+    for method in (f"GET {url} > {out}", f"curl -fsSL -o {out} {url}", f"wget -q -O {out} {url}"):
+        try:
+            run_command(method, f"Trying: {method}", debug=True, continue_on_error=False)
+            return True
+        except CMD_ERRORS:
+            continue
+    return False
+
+def download_wp_cli():
+    """ Download WP-CLI into a private temp dir and verify its SHA-512. Returns the phar path. """
+    phar_dir = tempfile.mkdtemp(prefix="wp-cli-")  # mode 0700, removed on exit
+    atexit.register(shutil.rmtree, phar_dir, ignore_errors=True)
+    phar = os.path.join(phar_dir, "wp-cli.phar")
+    checksum_file = phar + ".sha512"
+
+    if not (download_file(WPCLI_URL, phar) and download_file(WPCLI_URL + ".sha512", checksum_file)):
+        raise Exception("Failed to download WP CLI with GET, curl, or wget")
+
+    with open(checksum_file) as f:
+        expected = f.read().split()[0]
+    with open(phar, "rb") as f:
+        actual = hashlib.sha512(f.read()).hexdigest()
+    if actual != expected:
+        raise Exception("Downloaded WP CLI failed the SHA-512 check")
+
+    os.chmod(phar, 0o755)
+    if not is_wp_cli(shlex.quote(phar)):
+        raise Exception("Downloaded file does not run as WP CLI")
+    logging.debug(f"Downloaded and verified wp-cli.phar: {phar}")
+    return phar
+
 @lru_cache(maxsize=1)
 def ensure_wp_cli(path):
     """Ensure WP CLI is available, download if needed. Result is cached."""
 
-    wp_path = f"--path={path}"
+    wp_path = f"--path={shlex.quote(path)}"
     wp_flags = "--skip-themes --skip-plugins --color"
     env_flags = "SHELL_PIPE=0"
 
+    def build(wpcli_path):
+        return f"{env_flags} {shlex.quote(wpcli_path)} {wp_flags} {wp_path}"
+
     try:
-        wpcli_path = run_command( "which wp", "WP-CLI", silent=True).strip()
+        wpcli_path = run_command("which wp", "WP-CLI", silent=True, continue_on_error=False)
         logging.debug(f"Found system WP-CLI: {wpcli_path}")
-        return f"{env_flags} {wpcli_path} {wp_flags} {wp_path}"
+        return build(wpcli_path)
     except subprocess.CalledProcessError:
         pass
 
-    if os.path.isfile("/tmp/wp-cli.phar-ok"):
-           wpcli_path="/tmp/wp-cli.phar-ok"
-           logging.debug(f"Found {wpcli_path}")
-
-           if not os.access(wpcli_path, os.X_OK):
-                os.chmod(wpcli_path, 0o755)
-                logging.debug(f"Setting +x permissions for {wpcli_path}")
-
-    try:
-            result = run_command(f"{wpcli_path} --version",
-                               #"Verifying WP-CLI",
-                               silent=True,
-                               debug=True,
-                               timeout=10)
-            if "WP-CLI" in result:
-                logging.debug(f"Verified WP-CLI at {wpcli_path}")
-                return f"{env_flags} {wpcli_path} {wp_flags} {wp_path}"
-            else:
-                logging.warning(f"File at {wpcli_path} doesn't appear to be WP-CLI")
-                return False
-
-    except subprocess.CalledProcessError:
-            logging.warning(f"Failed to verify WP-CLI at {wpcli_path}")
-            pass
-
-    # WP CLI not found, need to download
     logging.debug("Downloading WP-CLI...")
-    download_url = "https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar"
-    download_methods = [
-        f"GET {download_url} > /tmp/wp-cli.phar-ok",
-        f"curl -o /tmp/wp-cli.phar-ok {download_url}",
-        f"wget -O /tmp/wp-cli.phar-ok {download_url}"
-    ]
-
-    download_success = False
-    for method in download_methods:
-        try:
-            run_command(method, f"Trying: {method}", debug=True)
-            download_success = True
-            break
-        except subprocess.CalledProcessError:
-            continue
-
-    if not download_success:
-        raise Exception("Failed to download WP CLI with GET, curl, or wget")
-
-    if os.path.isfile("/tmp/wp-cli.phar-ok"):
-        wpcli_path = "/tmp/wp-cli.phar-ok"
-        os.chmod(wpcli_path, 0o755)
-        logging.debug(f"Downloaded wp-cli.phar in /tmp: {wpcli_path}")
-        return f"{env_flags} {wpcli_path} {wp_flags} {wp_path}"
+    return build(download_wp_cli())
 
 
-def get_wp_path_from_wpcli():
-    """ Getting wp_path to use in list_non_plugins() and list_non_wp_files() """
-    import re
-    path_match = re.search(r'--path=([^\s]+)', WPCLI_PATH)
-    return path_match.group(1) if path_match else "."
 ###                       ###
 ### Check functions START ###
 ###                       ###
@@ -281,7 +287,7 @@ def cleanup_plugins():
             
             for plugin in plugin_list:
                 try:
-                    run_command(f"{WPCLI_PATH} plugin delete {plugin}", f"Deleting plugin: {plugin}")
+                    run_command(f"{WPCLI_PATH} plugin delete {shlex.quote(plugin)}", f"Deleting plugin: {plugin}", continue_on_error=False)
                     success_count += 1
                 except subprocess.CalledProcessError as e:
                     logging.warning(f"Failed to delete plugin {plugin}: {e}")
@@ -302,7 +308,7 @@ def cleanup_themes():
             
             for theme in theme_list:
                 try:
-                    run_command(f"{WPCLI_PATH} theme delete {theme}", f"Deleting theme: {theme}")
+                    run_command(f"{WPCLI_PATH} theme delete {shlex.quote(theme)}", f"Deleting theme: {theme}", continue_on_error=False)
                     success_count += 1
                 except subprocess.CalledProcessError as e:
                     logging.warning(f"Failed to delete theme {theme}: {e}")
@@ -324,9 +330,9 @@ def update_themes():
 def reinstall_plugins():
     """ Reinstall all plugins """
     try:
-        plugins = run_command(f"{WPCLI_PATH} plugin list --field=name", debug=True)
+        plugins = run_command(f"{WPCLI_PATH} plugin list --field=name", debug=True, continue_on_error=False)
         plugin_list = [p.strip() for p in plugins.split('\n') if p.strip()]
-    except:
+    except CMD_ERRORS:
         logging.error("Failed to get plugin list")
         return
 
@@ -348,25 +354,25 @@ def reinstall_plugins():
 def get_plugin_version(plugin_name: str) -> str:
     """Get plugin version, return 'unknown' if failed."""
     try:
-        return run_command(f"{WPCLI_PATH} plugin get {plugin_name} --field=version", silent=True).strip()
-    except:
+        return run_command(f"{WPCLI_PATH} plugin get {shlex.quote(plugin_name)} --field=version", silent=True, continue_on_error=False).strip()
+    except CMD_ERRORS:
         return "unknown"
 
 def reinstall_plugin(plugin_name: str) -> bool:
     """Reinstall plugin, return True if successful."""
     try:
-        run_command(f"{WPCLI_PATH} plugin install {plugin_name} --force", silent=False)
+        run_command(f"{WPCLI_PATH} plugin install {shlex.quote(plugin_name)} --force", silent=False, continue_on_error=False)
         return True
-    except:
+    except CMD_ERRORS:
         return False
 
 def reinstall_themes():
     """Reinstall all active themes with simple status output."""
     # Get active themes
     try:
-        themes = run_command(f"{WPCLI_PATH} theme list --field=name")
+        themes = run_command(f"{WPCLI_PATH} theme list --field=name", continue_on_error=False)
         theme_list = [p.strip() for p in themes.split('\n') if p.strip()]
-    except:
+    except CMD_ERRORS:
         logging.error("Failed to get theme list")
         return
 
@@ -389,47 +395,61 @@ def reinstall_themes():
 def get_theme_version(theme_name: str) -> str:
     """Get theme version, return 'unknown' if failed."""
     try:
-        return run_command(f"{WPCLI_PATH} theme get {theme_name} --field=version", silent=True).strip()
-    except:
+        return run_command(f"{WPCLI_PATH} theme get {shlex.quote(theme_name)} --field=version", silent=True, continue_on_error=False).strip()
+    except CMD_ERRORS:
         return "unknown"
 
 def reinstall_theme(theme_name: str) -> bool:
     """Reinstall theme, return True if successful."""
     try:
-        run_command(f"{WPCLI_PATH} theme install {theme_name} --force", silent=True)
+        run_command(f"{WPCLI_PATH} theme install {shlex.quote(theme_name)} --force", silent=True, continue_on_error=False)
         return True
-    except:
+    except CMD_ERRORS:
         return False
 
 def destroy_admin_sessions():
     """ Destroy all admin sessions """
     try:
-        administrators = run_command(f"{WPCLI_PATH} user list --role=administrator --field=ID", silent=True)
+        administrators = run_command(f"{WPCLI_PATH} user list --role=administrator --field=ID", silent=True, continue_on_error=False)
         administrators_list = [p.strip() for p in administrators.split('\n') if p.strip()]
-    except:
+    except CMD_ERRORS:
         logging.error("Failed to get administrators")
         return
         
     logging.info("Destroying administrators' sessions")
     for admin in administrators_list:
-            run_command(f"{WPCLI_PATH} user session destroy {admin} --all")
+            run_command(f"{WPCLI_PATH} user session destroy {shlex.quote(admin)} --all")
 
 def cleanup_sessions():
     """ Destroy ALL sessions """
     try:
-        users = run_command(f"{WPCLI_PATH} user list --field=ID", silent=True)
+        users = run_command(f"{WPCLI_PATH} user list --field=ID", silent=True, continue_on_error=False)
         user_list = [p.strip() for p in users.split('\n') if p.strip()]
-    except:
+    except CMD_ERRORS:
         logging.error("Failed to get administrators")
         return
         
     logging.info("Destroying users sessions")
     for user in user_list:
-            run_command(f"{WPCLI_PATH} user session destroy {user} --all")
+            run_command(f"{WPCLI_PATH} user session destroy {shlex.quote(user)} --all")
     
+def list_ctimes(directory, names):
+    """ Format "name  ctime" lines, oldest first. Python replaces the GNU only `stat -c`
+    and avoids passing file names through the shell. """
+    rows = sorted((os.lstat(os.path.join(directory, name)).st_ctime, name) for name in names)
+    width = max((len(name) for _, name in rows), default=0)
+    return "\n".join(f"{name:<{width}}  {datetime.fromtimestamp(ctime):%Y-%m-%d %H:%M:%S}"
+                     for ctime, name in rows)
+
 def list_old_plugins():
-    """ List plugins that haven't been updated within the last 15 minutes """
-    run_command("find wp-content/plugins -maxdepth 1 -mindepth 1 -type d -mmin +15 -exec stat -c '%n %z' {} \; | column -t", "Plugins that were NOT installed or updated in the last 15 minutes")
+    """ List plugins that have not been updated within the last 15 minutes """
+    plugins_dir = "wp-content/plugins"
+    cutoff = time.time() - 15 * 60
+    old = [entry.name for entry in os.scandir(plugins_dir)
+           if entry.is_dir(follow_symlinks=False)
+           and entry.stat(follow_symlinks=False).st_mtime < cutoff]
+    logging.info("Plugins that were NOT installed or updated in the last 15 minutes\n"
+                 + (list_ctimes(plugins_dir, old) if old else "--"))
 
 def disable_comments():
     """Disable comments using Python approach."""
@@ -458,8 +478,8 @@ def php_malware_scanner():
 
     # Check prerequisites
     try:
-        run_command("git --version", "Checking git availability", debug=True)
-        run_command("php --version", "Checking PHP availability", debug=True)
+        run_command("git --version", "Checking git availability", debug=True, continue_on_error=False)
+        run_command("php --version", "Checking PHP availability", debug=True, continue_on_error=False)
     except subprocess.CalledProcessError:
         logging.error("Missing prerequisites: git and php are required")
         raise
@@ -470,8 +490,10 @@ def php_malware_scanner():
 
             # Clone the repository
             run_command(
-                f"git clone https://github.com/scr34m/php-malware-scanner.git {tmp_dir} -q",
-                "Cloning PHP malware scanner repository"
+                f"git clone -q https://github.com/scr34m/php-malware-scanner.git {shlex.quote(tmp_dir)}"
+                f" && git -C {shlex.quote(tmp_dir)} checkout -q {MALWARE_SCANNER_COMMIT}",
+                "Cloning PHP malware scanner repository",
+                continue_on_error=False
             )
 
             # Verify scanner was downloaded
@@ -490,8 +512,8 @@ def php_malware_scanner():
 
             # Run the scanner
             scanner_command = (
-                f"php {scanner_path} "
-                f"-p -k -n -d {os.getcwd()} -j {wp_version} "
+                f"php {shlex.quote(scanner_path)} "
+                f"-p -k -n -d {shlex.quote(os.getcwd())} -j {shlex.quote(wp_version)} "
                 f"-w -c -s -t --disable-stats"
             )
 
@@ -510,23 +532,22 @@ def php_malware_scanner():
 
 def list_non_plugins():
     """ List files/directories in /wp-content/plugins that don't show up at `wp plugin list` """
-    wp_path = get_wp_path_from_wpcli()
-    try:
-        result = run_command(f"find {wp_path}/wp-content/plugins/ -maxdepth 1 -mindepth 1 ! -name index.php -exec basename {{}} \; | grep -vxFf <({WPCLI_PATH} plugin list --field=name --skip-plugins --skip-themes)", "Files/directories in /wp-content/plugins that are NOT plugins", silent=True)
-    except subprocess.CalledProcessError as e:
-        if e.returncode == 1:
-            logging.info("No non-plugins found - all directories are properly registered WordPress plugins")
-            return
-    if result:
-        all_items = [item.strip() for item in result.split('\n') if item.strip()]
-        files_string = " ".join(f'"{item}"' for item in all_items)
-        run_command(f"cd {wp_path}/wp-content/plugins; stat -c '%n|%z' {files_string} | column -t -s '|'|  sort -k2,3", "Non-plugins in /wp-content/plugins (format: file ctime)")
+    plugins_dir = f"{WP_PATH}/wp-content/plugins"
+    registered = set(run_command(f"{WPCLI_PATH} plugin list --field=name",
+                                 silent=True,
+                                 continue_on_error=False).split())
+    non_plugins = [name for name in os.listdir(plugins_dir)
+                   if name != "index.php" and name not in registered]
+
+    if non_plugins:
+        logging.info("Non-plugins in /wp-content/plugins (format: file ctime)\n"
+                     + list_ctimes(plugins_dir, non_plugins))
     else:
         logging.info("No non-plugins found - all directories are properly registered WordPress plugins")
 
 def list_non_wp_files():
     """ List all files in the root not part of WordPress """
-    wp_path = get_wp_path_from_wpcli()
+    wp_path = WP_PATH
     logging.debug("Non-WP files/dirs in root directory")
     wp_standard_files = {
         "index.php", "license.txt", "readme.html", "wp-activate.php",
@@ -539,23 +560,15 @@ def list_non_wp_files():
         "favicon.ico", "cgi-bin", "wp-config.php", ".user.ini", ".ftpaccess"
     }
 
-    result = run_command(f"find {wp_path} -maxdepth 1 -mindepth 1 -exec basename {{}} \;",
-                        silent=True)
+    non_wp_items = [name for name in os.listdir(wp_path) if name not in wp_standard_files]
 
-    if result:
-        all_items = [item.strip() for item in result.split('\n') if item.strip()]
-        non_wp_items = [item for item in all_items if item not in wp_standard_files]
+    if non_wp_items:
+        logging.info("Non-WP files/dirs in root directory (format: file ctime):\n"
+                     + list_ctimes(wp_path, non_wp_items))
+    else:
+        logging.info("No non-WP files found")
 
-        if non_wp_items:
-            files_string = " ".join(non_wp_items)
-            stat_result = run_command(f'cd {wp_path}; stat -c "%n %z" {files_string} | column -t | sort -k2,3', silent=True)
-            logging.info("Non-WP files/dirs in root directory (format: file ctime):\n" + stat_result)
-        else:
-            logging.info("No non-WP files found")
-
-        return non_wp_items
-
-    return []
+    return non_wp_items
 
 def dir_path(path):
     """ Construct the path from argparse """
@@ -634,7 +647,8 @@ def setup_environment(args):
     """Setup logging and WP-CLI environment."""
     setup_logging(args.verbose)
     
-    global WPCLI_PATH
+    global WPCLI_PATH, WP_PATH
+    WP_PATH = args.path
     WPCLI_PATH = ensure_wp_cli(args.path)
     
     if not check_environment():
