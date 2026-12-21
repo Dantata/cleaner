@@ -608,7 +608,7 @@ def main():
     parser = argparse.ArgumentParser(description="WordPress scanner - JSON output")
     parser.add_argument("-p", "--path", default=os.getcwd(), help="Path to the WordPress installation")
     parser.add_argument("--wp-bin", default="wp", help="wp-cli binary/command to use")
-    parser.add_argument("-f", "--format", choices=["json", "text"], default="json", help="Output format")
+    parser.add_argument("-f", "--format", choices=["text", "json"], default="text", help="Output format (default: text)")
     parser.add_argument("-c", "--check", default="all",
                         help="Comma separated checks to run, or all. Available: " + ", ".join(CHECKS))
     args = parser.parse_args()
