@@ -13,6 +13,7 @@ import shlex
 import stat
 import subprocess
 import sys
+import textwrap
 from datetime import datetime
 
 
@@ -390,7 +391,7 @@ def check_wp_version(wp_path, wp_bin="wp"):
             details[key.strip()] = value.strip()
     version = details.get("WordPress version")
     return _record("wp_version", [] if version else ["Could not find the WordPress version in the output"],
-                   version=version, language=details.get("Package language"), details=details)
+                   version=version, language=details.get("Package language"))
 
 
 CONFIG_AUTO_UPDATE_RE = re.compile(r"^\s*define\s*\(.*WP_AUTO_UPDATE_")
@@ -460,17 +461,20 @@ def check_users(wp_path, wp_bin="wp"):
 
 
 def check_admin_sessions(wp_path, wp_bin="wp"):
+    """One row per session. An administrator without sessions keeps one row without session fields."""
     admins, err = _wp_json(wp_bin, wp_path, "user", "list", "--role=administrator", "--fields=ID,user_login")
     if err:
-        return _record("admin_sessions", [err], administrators=[])
-    result = []
+        return _record("admin_sessions", [err], sessions=[])
+    rows = []
     for admin in sorted(admins, key=lambda a: int(a["ID"])):
         sessions, err = _wp_json(wp_bin, wp_path, "user", "session", "list", str(admin["ID"]))
-        entry = {"ID": admin["ID"], "user_login": admin.get("user_login"), "sessions": sessions or []}
+        who = {"ID": admin["ID"], "user_login": admin.get("user_login")}
         if err:
-            entry["sessions_error"] = err
-        result.append(entry)
-    return _record("admin_sessions", administrators=result)
+            rows.append({**who, "sessions_error": err})
+        for session in sessions or [{}]:
+            session = {k: v for k, v in session.items() if k != "token"}  # not needed, keep output short
+            rows.append({**who, **session})
+    return _record("admin_sessions", sessions=rows)
 
 
 DISALLOW_FILE_MODS_RE = re.compile(
@@ -550,10 +554,61 @@ def run_checks(names, wp_path, wp_bin):
     return results
 
 
+# --- text output ----------------------------------------------------------
+#
+# One generic renderer for all records: lists of objects become tables,
+# lists of strings become one wrapped line, everything else key: value.
+# Empty values are left out, the JSON output has them all.
+
+def _cell(value):
+    if value is None:
+        return ""
+    if isinstance(value, list):
+        return ", ".join(map(str, value))
+    if isinstance(value, dict):
+        return json.dumps(value)
+    return str(value)
+
+
+def _table_lines(rows, pad):
+    columns = list(dict.fromkeys(key for row in rows for key in row))
+    cells = [[_cell(row.get(c)) for c in columns] for row in rows]
+    widths = [max(len(c), *(len(row[i]) for row in cells)) for i, c in enumerate(columns)]
+    return [pad + "  ".join(v.ljust(w) for v, w in zip(line, widths)).rstrip()
+            for line in [columns] + cells]
+
+
+def _record_lines(record):
+    lines = [f"[{record['status'].upper()}] {record['name']}"]
+    for key, value in record.items():
+        if key in ("name", "status", "errors") or value in (None, "", [], {}):
+            continue
+        if isinstance(value, list) and all(isinstance(v, dict) for v in value):
+            lines.append(f"  {key} ({len(value)}):")
+            lines += _table_lines(value, "    ")
+        elif isinstance(value, list):
+            lines += textwrap.wrap(f"{key} ({len(value)}): {_cell(value)}", width=100,
+                                   initial_indent="  ", subsequent_indent="    ")
+        else:
+            lines.append(f"  {key}: {_cell(value)}")
+    lines += [f"  ERROR: {error}" for error in record["errors"]]
+    return lines
+
+
+def format_text(report):
+    counts = {status: sum(r["status"] == status for r in report["results"]) for status in EXIT_CODES}
+    lines = [f"{report['path']}: {report['status'].upper()} "
+             f"({', '.join(f'{n} {status}' for status, n in counts.items())})"]
+    for record in report["results"]:
+        lines += [""] + _record_lines(record)
+    return "\n".join(lines)
+
+
 def main():
     parser = argparse.ArgumentParser(description="WordPress scanner - JSON output")
     parser.add_argument("-p", "--path", default=os.getcwd(), help="Path to the WordPress installation")
     parser.add_argument("--wp-bin", default="wp", help="wp-cli binary/command to use")
+    parser.add_argument("-f", "--format", choices=["json", "text"], default="json", help="Output format")
     parser.add_argument("-c", "--check", default="all",
                         help="Comma separated checks to run, or all. Available: " + ", ".join(CHECKS))
     args = parser.parse_args()
@@ -568,7 +623,8 @@ def main():
 
     results = run_checks(names, wp_path, args.wp_bin)
     status = max((r["status"] for r in results), key=EXIT_CODES.get, default="ok")
-    print(json.dumps({"path": wp_path, "status": status, "results": results}, indent=2))
+    report = {"path": wp_path, "status": status, "results": results}
+    print(format_text(report) if args.format == "text" else json.dumps(report, indent=2))
     return EXIT_CODES[status]
 
 
