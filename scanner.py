@@ -9,6 +9,7 @@ Exit code: 0 all ok, 1 a check found a mismatch, 2 a check or action had an erro
 import argparse
 import json
 import os
+import pwd
 import re
 import shlex
 import shutil
@@ -147,11 +148,9 @@ def _find_json_array(text):
     return [], None, "[{" in text
 
 
-def verify_plugins(wp_path, wp_bin="wp"):
-    """Run `wp plugin verify-checksums --all` and return a structured result."""
-    command = _wp_command(
-        wp_bin, wp_path, "plugin", "verify-checksums", "--all", "--format=json")
-    result = run_command(command)
+def _verify_checksums(wp_path, wp_bin, *targets):
+    """Run `plugin verify-checksums` for --all or for named plugins and parse the output."""
+    result = run_command(_wp_command(wp_bin, wp_path, "plugin", "verify-checksums", *targets, "--format=json"))
     combined = _clean_cli_text(result["stdout"] + result["stderr"])
 
     skipped_plugins = [
@@ -163,16 +162,13 @@ def verify_plugins(wp_path, wp_bin="wp"):
         for m in SKIP_RE.finditer(combined)
     ]
 
-    summary_match = SUMMARY_RE.search(combined)
-    checked = int(summary_match.group("checked")) if summary_match else None
-    total = int(summary_match.group("total")) if summary_match else None
-
+    summary = SUMMARY_RE.search(combined)
     failed_count = 0
-    if summary_match and summary_match.group("label") == "failed":
-        failed_count = int(summary_match.group("count"))
+    if summary and summary.group("label") == "failed":
+        failed_count = int(summary.group("count"))
         skipped_count = len(skipped_plugins)
-    elif summary_match and summary_match.group("label") == "skipped":
-        skipped_count = int(summary_match.group("count"))
+    elif summary and summary.group("label") == "skipped":
+        skipped_count = int(summary.group("count"))
     else:
         skipped_count = len(skipped_plugins)
 
@@ -181,8 +177,8 @@ def verify_plugins(wp_path, wp_bin="wp"):
     # Don't let the summary line itself (which starts with "Error:" in the
     # failure case), or the JSON blob, get counted as a generic script error.
     remaining = combined
-    if summary_match:
-        remaining = remaining[: summary_match.start()] + remaining[summary_match.end() :]
+    if summary:
+        remaining = remaining[: summary.start()] + remaining[summary.end() :]
     if json_raw:
         remaining = remaining.replace(json_raw, "")
     errors = ERROR_RE.findall(remaining)
@@ -191,24 +187,75 @@ def verify_plugins(wp_path, wp_bin="wp"):
     # anything, e.g. a PHP fatal error or a missing binary. Never report "ok".
     if result["returncode"] is None:
         errors.append("wp-cli timed out")
-    elif summary_match is None and not mismatches:
+    elif summary is None and not mismatches:
         errors.append(f"No verification summary in wp-cli output (exit code {result['returncode']})")
 
-    # verify-checksums never names the plugins that passed, only counts and
-    # the names of skipped/failed ones. Get the full list separately and
-    # subtract, to produce actual OK plugin names.
+    return {
+        "result": result, "summary": summary, "errors": errors, "parse_failed": parse_failed,
+        "skipped_plugins": skipped_plugins, "skipped_count": skipped_count,
+        "failed_count": failed_count, "mismatches": mismatches,
+    }
+
+
+def _verify_each(wp_path, wp_bin, plugins):
+    """Fallback when --all aborts (for instance an unreadable directory inside one plugin):
+    verify plugin by plugin, so one broken plugin does not hide the others.
+    Returns (merged run, verified names, unverifiable [{plugin, reason}])."""
+    merged = {"skipped_plugins": [], "mismatches": [], "errors": [], "parse_failed": False}
+    verified, unverifiable = [], []
+    for name in plugins:
+        if name.startswith("-"):
+            unverifiable.append({"plugin": name, "reason": "name starts with a dash"})
+            continue
+        run = _verify_checksums(wp_path, wp_bin, name)
+        if run["summary"] is None and not run["mismatches"]:
+            unverifiable.append({"plugin": name, "reason": "; ".join(run["errors"])})
+            continue
+        merged["skipped_plugins"] += run["skipped_plugins"]
+        merged["mismatches"] += run["mismatches"]
+        merged["parse_failed"] = merged["parse_failed"] or run["parse_failed"]
+        if not (run["mismatches"] or run["skipped_plugins"] or run["failed_count"]):
+            verified.append(name)
+    return merged, verified, unverifiable
+
+
+def verify_plugins(wp_path, wp_bin="wp"):
+    """Run `wp plugin verify-checksums --all` and return a structured result."""
+    run = _verify_checksums(wp_path, wp_bin, "--all")
+    result, summary = run["result"], run["summary"]
+    all_plugins, must_use_plugins, list_result = _list_plugins(wp_path, wp_bin)
+
+    note, verified_each, unverifiable = None, None, []
+    aborted = summary is None and not run["mismatches"] and result["returncode"] is not None
+    if aborted and list_result["returncode"] == 0 and all_plugins:
+        merged, verified, unverifiable = _verify_each(wp_path, wp_bin, all_plugins)
+        if len(unverifiable) < len(all_plugins):  # at least one plugin gave a result
+            note = f"wp-cli aborted with --all ({'; '.join(run['errors'])}). Plugins were verified one by one."
+            run = {**run, **merged, "errors": [], "failed_count": 0, "summary": None}
+            verified_each = verified
+
+    skipped_plugins, mismatches, errors = run["skipped_plugins"], run["mismatches"], list(run["errors"])
     failed_plugins = sorted({m["plugin_name"] for m in mismatches if m.get("plugin_name")})
     skipped_names = {p["plugin"] for p in skipped_plugins}
-
-    all_plugins, must_use_plugins, list_result = _list_plugins(wp_path, wp_bin)
     if list_result["returncode"] != 0:
         errors.append(f"plugin list failed: {_clean_cli_text(list_result['stderr'])}")
-    # Only when wp-cli finished (summary line printed). After an abort nothing is known to be verified.
-    verified_plugins = [p for p in all_plugins if p not in skipped_names and p not in failed_plugins] if summary_match else []
 
-    if errors or parse_failed:
+    if verified_each is not None:
+        verified_plugins = verified_each
+        checked, total, skipped_count, failed_count = len(verified_each), len(all_plugins), len(skipped_plugins), len(failed_plugins)
+    else:
+        # verify-checksums never names the plugins that passed, only counts and
+        # the names of skipped/failed ones. Get the full list separately and
+        # subtract. Only when wp-cli finished (summary line printed): after an
+        # abort nothing is known to be verified.
+        verified_plugins = [p for p in all_plugins if p not in skipped_names and p not in failed_plugins] if summary else []
+        checked = int(summary.group("checked")) if summary else None
+        total = int(summary.group("total")) if summary else None
+        skipped_count, failed_count = run["skipped_count"], run["failed_count"]
+
+    if errors or run["parse_failed"]:
         status = "error"
-    elif mismatches or failed_count:
+    elif mismatches or failed_count or unverifiable:
         status = "mismatch"
     else:
         status = "ok"
@@ -224,12 +271,16 @@ def verify_plugins(wp_path, wp_bin="wp"):
         "failed": failed_count,
         "failed_plugins": failed_plugins,
         "verified_plugins": verified_plugins,
+        # wp-cli could not verify these (for instance an unreadable directory). Investigate.
+        "unverifiable_plugins": unverifiable,
         # Not covered by verify-checksums, so not verified. Check them by hand.
         "unverified_must_use_plugins": must_use_plugins,
         "mismatches": mismatches,
         "errors": errors,
     }
-    if parse_failed:
+    if note:
+        record["note"] = note
+    if run["parse_failed"]:
         # Keep the raw text only when something needs debugging, not on every run.
         record["raw_stdout"] = result["stdout"]
     return record
@@ -484,6 +535,37 @@ def check_non_wp_files(wp_path, wp_bin="wp"):
     return _record("non_wp_files", mismatch=bool(unknown), items=_describe_entries(wp_path, unknown))
 
 
+def check_unreadable_paths(wp_path, wp_bin="wp"):
+    """Files and directories that nobody (or the current user) can read, for instance mode 0111.
+    wp-cli and scanners cannot look inside them, and attackers use this to hide things."""
+    found = []
+    for folder, dirs, files in os.walk(wp_path):
+        for name in dirs + files:
+            path = os.path.join(folder, name)
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                continue
+            is_dir = stat.S_ISDIR(st.st_mode)
+            access = os.R_OK | os.X_OK if is_dir else os.R_OK
+            if st.st_mode & 0o444 and os.access(path, access):
+                continue
+            try:
+                owner = pwd.getpwuid(st.st_uid).pw_name
+            except KeyError:
+                owner = str(st.st_uid)
+            found.append({
+                "path": os.path.relpath(path, wp_path),
+                "type": "dir" if is_dir else "file",
+                "mode": f"{st.st_mode & 0o7777:04o}",
+                "owner": owner,
+                "mtime": datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds"),
+            })
+    return _record("unreadable_paths", mismatch=bool(found), items=sorted(found, key=lambda e: e["path"]))
+
+
 # Same order as cleaner.py's `-t check`.
 CHECKS = {
     "wp_version": check_wp_version,
@@ -497,6 +579,7 @@ CHECKS = {
     "disallow_file_mods": check_disallow_file_mods,
     "non_plugins": check_non_plugins,
     "non_wp_files": check_non_wp_files,
+    "unreadable_paths": check_unreadable_paths,
 }
 EXIT_CODES = {"ok": 0, "mismatch": 1, "error": 2}
 
