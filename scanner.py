@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
 WordPress scanner - JSON-first rewrite of cleaner.py.
-Read-only check suite (cleaner.py `-t check`), one JSON record per check.
-Exit code: 0 all ok, 1 a check found a mismatch, 2 a check had an error.
+Read-only check suite (cleaner.py `-t check`): -c NAMES
+Clean actions (cleaner.py `-t clean`): --clean NAMES, dry run unless --apply
+Exit code: 0 all ok, 1 a check found a mismatch, 2 a check or action had an error.
 """
 
 import argparse
@@ -10,10 +11,13 @@ import json
 import os
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import textwrap
+import time
 from datetime import datetime
 
 
@@ -230,66 +234,6 @@ def verify_plugins(wp_path, wp_bin="wp"):
     return record
 
 
-# --- plugin reinstall -----------------------------------------------------
-#
-# Ports cleaner.py's reinstall_plugins()/reinstall_plugin(), reformatted to
-# three outcomes instead of the original's "updated to X (was Y)" text.
-#
-# Confirmed against a real run: `wp plugin install _patchstack --force` on a
-# plugin that is not a wp.org slug (likely a must-use plugin, see _list_plugins) produced:
-#   Warning: _patchstack: Plugin not found.
-#   Warning: The '_patchstack' plugin could not be found.
-#   Error: No plugins installed.
-# Narrow on purpose: a bare "not found" also matches "wp: command not found".
-NOT_ON_WPORG_RE = re.compile(r"Plugin not found|plugin could not be found", re.IGNORECASE)
-
-
-def reinstall_plugin(wp_path, plugin_name, wp_bin="wp"):
-    """Reinstall one plugin with --force. Returns a structured result."""
-    result = run_command(_wp_command(
-        wp_bin, wp_path, "plugin", "install", plugin_name, "--force"))
-    combined = _clean_cli_text(result["stdout"] + result["stderr"])
-
-    if result["returncode"] == 0:
-        version_result = run_command(_wp_command(
-            wp_bin, wp_path, "plugin", "get", plugin_name, "--field=version"))
-        version = version_result["stdout"].strip() or "unknown"
-        return {"plugin": plugin_name, "status": "success", "version": version}
-
-    if NOT_ON_WPORG_RE.search(combined):
-        return {"plugin": plugin_name, "status": "skipped", "reason": "not on wp.org"}
-
-    return {"plugin": plugin_name, "status": "failed", "reason": combined.strip() or "unknown error"}
-
-
-def reinstall_plugins(wp_path, wp_bin="wp"):
-    """Reinstall every installed plugin, one wp-cli call each."""
-    plugin_list, _must_use, list_result = _list_plugins(wp_path, wp_bin)
-    if list_result["returncode"] != 0:
-        return {
-            "name": "reinstall_plugins",
-            "command": list_result["command"],
-            "error": f"plugin list failed: {_clean_cli_text(list_result['stderr'])}",
-            "total": 0, "success": 0, "skipped": 0, "failed": 0, "results": [],
-        }
-
-    results = [reinstall_plugin(wp_path, plugin, wp_bin) for plugin in plugin_list]
-    # Good news first, bad news last, same convention as the bash version's
-    # _sort_by_status. Stable sort, order within each status is preserved.
-    status_order = {"success": 0, "skipped": 1, "failed": 2}
-    results.sort(key=lambda r: status_order.get(r["status"], 3))
-
-    return {
-        "name": "reinstall_plugins",
-        "command": list_result["command"],
-        "total": len(plugin_list),
-        "success": sum(1 for r in results if r["status"] == "success"),
-        "skipped": sum(1 for r in results if r["status"] == "skipped"),
-        "failed": sum(1 for r in results if r["status"] == "failed"),
-        "results": results,
-    }
-
-
 # --- check suite ----------------------------------------------------------
 #
 # Ports of cleaner.py's `-t check` functions. Statuses: "ok", "mismatch"
@@ -381,15 +325,23 @@ def _grep_php_tree(root, regex):
     return hits
 
 
-def check_wp_version(wp_path, wp_bin="wp"):
+def _core_details(wp_path, wp_bin):
+    """Parse `wp core version --extra` into a dict. Returns (details, error)."""
     result = run_command(_wp_command(wp_bin, wp_path, "core", "version", "--extra"))
     if result["returncode"] != 0:
-        return _record("wp_version", [_failure(result)])
+        return None, _failure(result)
     details = {}
     for line in result["stdout"].splitlines():
         key, sep, value = line.partition(":")
         if sep:
             details[key.strip()] = value.strip()
+    return details, None
+
+
+def check_wp_version(wp_path, wp_bin="wp"):
+    details, err = _core_details(wp_path, wp_bin)
+    if err:
+        return _record("wp_version", [err])
     version = details.get("WordPress version")
     return _record("wp_version", [] if version else ["Could not find the WordPress version in the output"],
                    version=version, language=details.get("Package language"))
@@ -548,14 +500,205 @@ CHECKS = {
 EXIT_CODES = {"ok": 0, "mismatch": 1, "error": 2}
 
 
-def run_checks(names, wp_path, wp_bin):
+def run_steps(registry, names, wp_path, wp_bin, *extra):
+    """Run checks (extra = ()) or clean actions (extra = (apply,)). One crash does not stop the others."""
     results = []
     for name in names:
         try:
-            results.append(CHECKS[name](wp_path, wp_bin))
-        except Exception as e:  # one broken check must not hide the others
+            results.append(registry[name](wp_path, wp_bin, *extra))
+        except Exception as e:
             results.append(_record(name, [f"{type(e).__name__}: {e}"]))
     return results
+
+
+# --- clean actions -------------------------------------------------------
+#
+# Ports of cleaner.py's `-t clean`. Every action is a function
+# (wp_path, wp_bin, apply) that returns one record with an `actions` table.
+# Without apply nothing is changed, the actions are only "planned".
+# Row status: planned, done, skipped, failed. A failed row makes the record an error.
+#
+# Confirmed against a real run: `wp plugin install _patchstack --force` (a
+# must-use plugin, not a wp.org slug) produced:
+#   Warning: _patchstack: Plugin not found.
+#   Warning: The '_patchstack' plugin could not be found.
+#   Error: No plugins installed.
+# The theme wording is NOT confirmed, it is assumed to be the same.
+# Narrow on purpose: a bare "not found" also matches "wp: command not found".
+NOT_ON_WPORG_RE = re.compile(r"(Plugin|Theme) not found|(plugin|theme) could not be found", re.IGNORECASE)
+OLD_PLUGIN_MINUTES = 15
+COMMENT_BATCH = 100
+
+
+def _action(target, action, status, detail=""):
+    return {"target": target, "action": action, "status": status, "detail": detail}
+
+
+def _clean_record(name, actions, errors=None, **data):
+    errors = list(errors or []) + [f"{a['target']}: {a['detail']}" for a in actions if a["status"] == "failed"]
+    if not actions:
+        data.setdefault("note", "Nothing to do")
+    return _record(name, errors, actions=actions, **data)
+
+
+def _wp_action(wp_path, wp_bin, apply, target, action, *args):
+    """Run (apply) or plan (dry run) one wp-cli command. Returns an action row."""
+    if target.startswith("-"):  # a hostile name must not become an option
+        return _action(target, action, "skipped", "name starts with a dash")
+    if not apply:
+        return _action(target, action, "planned")
+    result = run_command(_wp_command(wp_bin, wp_path, *args))
+    if result["returncode"] == 0:
+        return _action(target, action, "done")
+    return _action(target, action, "failed", _clean_cli_text(result["stderr"] or result["stdout"]) or "unknown error")
+
+
+def _remove_path(path, label, apply):
+    """Remove a file or directory. Returns an action row, or None when it does not exist."""
+    if not os.path.lexists(path):
+        return None
+    if not apply:
+        return _action(label, "remove", "planned")
+    try:
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+        else:
+            os.remove(path)
+    except OSError as e:
+        return _action(label, "remove", "failed", str(e))
+    return _action(label, "remove", "done")
+
+
+def reinstall_core(wp_path, wp_bin="wp", apply=False):
+    """Replace wp-admin, wp-includes and the root core files with a fresh download (latest version)."""
+    details, err = _core_details(wp_path, wp_bin)
+    plugins_dir, err2 = _wp_path_output(wp_bin, wp_path, "plugin", "path")  # needs core, so ask before removing it
+    if err or err2:
+        return _record("reinstall_core", [e for e in (err, err2) if e])
+    locale = details.get("Package language") or "en_US"
+    download = ["core", "download", "--force", "--skip-content", "--version=latest", f"--locale={locale}"]
+    actions = []
+
+    if apply:
+        # Prove that the download works before anything is removed.
+        with tempfile.TemporaryDirectory(prefix="wp-core-") as tmp:
+            preflight = run_command(_wp_command(wp_bin, tmp, *download))
+        if preflight["returncode"] != 0:
+            return _clean_record("reinstall_core", [_action("core download", "preflight", "failed",
+                                 _clean_cli_text(preflight["stderr"] or preflight["stdout"]))])
+
+    actions += [_remove_path(os.path.join(wp_path, d), d, apply) for d in ("wp-admin", "wp-includes")]
+    actions.append(_wp_action(wp_path, wp_bin, apply, f"core (latest, {locale})", "download", *download))
+    actions += [_remove_path(os.path.join(plugins_dir, d), f"plugins/{d}", apply) for d in ("hello.php", "hello-dolly")]
+    return _clean_record("reinstall_core", [a for a in actions if a])
+
+
+def _remove_inactive(kind, wp_path, wp_bin, apply):
+    items, err = _wp_json(wp_bin, wp_path, kind, "list", "--status=inactive", "--fields=name")
+    if err:
+        return _record(f"remove_inactive_{kind}s", [err])
+    actions = [_wp_action(wp_path, wp_bin, apply, item["name"], "delete", kind, "delete", item["name"])
+               for item in items]
+    return _clean_record(f"remove_inactive_{kind}s", actions)
+
+
+def remove_inactive_plugins(wp_path, wp_bin="wp", apply=False):
+    return _remove_inactive("plugin", wp_path, wp_bin, apply)
+
+
+def remove_inactive_themes(wp_path, wp_bin="wp", apply=False):
+    return _remove_inactive("theme", wp_path, wp_bin, apply)
+
+
+def _reinstall_item(wp_path, kind, name, wp_bin):
+    """Reinstall one plugin or theme with --force. Returns an action row."""
+    if name.startswith("-"):
+        return _action(name, "reinstall", "skipped", "name starts with a dash")
+    result = run_command(_wp_command(wp_bin, wp_path, kind, "install", name, "--force"))
+    combined = _clean_cli_text(result["stdout"] + result["stderr"])
+    if result["returncode"] == 0:
+        version = run_command(_wp_command(wp_bin, wp_path, kind, "get", name, "--field=version"))["stdout"].strip()
+        return _action(name, "reinstall", "done", f"version {version or 'unknown'}")
+    if NOT_ON_WPORG_RE.search(combined):
+        return _action(name, "reinstall", "skipped", "not on wp.org")
+    return _action(name, "reinstall", "failed", combined or "unknown error")
+
+
+def reinstall_plugins(wp_path, wp_bin="wp", apply=False):
+    """Reinstall only plugins that verify-checksums could compare with wp.org (verified or modified).
+    Plugins without wp.org checksums (premium, renamed) are never reinstalled, so a plugin
+    cannot be replaced by a different wp.org plugin with the same slug."""
+    report = verify_plugins(wp_path, wp_bin)
+    if report["status"] == "error":
+        return _record("reinstall_plugins", ["verify_plugins failed: " + "; ".join(report["errors"])])
+    actions = []
+    for name in report["verified_plugins"] + report["failed_plugins"]:
+        actions.append(_reinstall_item(wp_path, "plugin", name, wp_bin) if apply
+                       else _action(name, "reinstall", "planned"))
+    actions += [_action(p["plugin"], "reinstall", "skipped", "no checksums on wp.org") for p in report["skipped_plugins"]]
+    dry_run_note = {} if apply else {"note": "Plugins removed by remove_inactive_plugins are not excluded in a dry run."}
+    return _clean_record("reinstall_plugins", actions, **dry_run_note)
+
+
+def reinstall_themes(wp_path, wp_bin="wp", apply=False):
+    """Reinstall every theme. WP-CLI cannot verify themes, so a custom theme with a wp.org slug
+    would be replaced. Check the dry run first."""
+    themes, err = _wp_json(wp_bin, wp_path, "theme", "list", "--fields=name")
+    if err:
+        return _record("reinstall_themes", [err])
+    actions = [_reinstall_item(wp_path, "theme", t["name"], wp_bin) if apply
+               else _action(t["name"], "reinstall", "planned") for t in themes]
+    return _clean_record("reinstall_themes", actions)
+
+
+def destroy_admin_sessions(wp_path, wp_bin="wp", apply=False):
+    admins, err = _wp_json(wp_bin, wp_path, "user", "list", "--role=administrator", "--fields=ID,user_login")
+    if err:
+        return _record("destroy_admin_sessions", [err])
+    actions = [_wp_action(wp_path, wp_bin, apply, a["user_login"], "destroy sessions",
+                          "user", "session", "destroy", str(a["ID"]), "--all") for a in admins]
+    return _clean_record("destroy_admin_sessions", actions)
+
+
+def disable_comments(wp_path, wp_bin="wp", apply=False):
+    """Close comments on all posts that have them open (post type post, like cleaner.py)."""
+    posts, err = _wp_json(wp_bin, wp_path, "post", "list", "--post_status=any", "--fields=ID,comment_status")
+    if err:
+        return _record("disable_comments", [err])
+    ids = [str(p["ID"]) for p in posts if p.get("comment_status") == "open"]
+    actions = [_wp_action(wp_path, wp_bin, apply, f"{len(chunk)} posts", "close comments",
+                          "post", "update", *chunk, "--comment_status=closed")
+               for chunk in (ids[i:i + COMMENT_BATCH] for i in range(0, len(ids), COMMENT_BATCH))]
+    return _clean_record("disable_comments", actions, posts_with_open_comments=len(ids))
+
+
+def old_plugins(wp_path, wp_bin="wp", apply=False):
+    """After a reinstall: plugin directories that were not written in the last minutes."""
+    if not apply:
+        return _record("old_plugins", note="Only meaningful after --apply (a dry run changes nothing).")
+    plugins_dir, err = _wp_path_output(wp_bin, wp_path, "plugin", "path")
+    if err:
+        return _record("old_plugins", [err])
+    cutoff = time.time() - OLD_PLUGIN_MINUTES * 60
+    old = [e.name for e in os.scandir(plugins_dir)
+           if e.is_dir(follow_symlinks=False) and e.stat(follow_symlinks=False).st_mtime < cutoff]
+    return _record("old_plugins", items=_describe_entries(plugins_dir, old),
+                   note=f"Plugins not installed or updated in the last {OLD_PLUGIN_MINUTES} minutes "
+                        "(expected for plugins that are not on wp.org).")
+
+
+# Same order as cleaner.py's `-t clean`.
+CLEAN = {
+    "reinstall_core": reinstall_core,
+    "remove_inactive_plugins": remove_inactive_plugins,
+    "remove_inactive_themes": remove_inactive_themes,
+    "reinstall_plugins": reinstall_plugins,
+    "reinstall_themes": reinstall_themes,
+    "destroy_admin_sessions": destroy_admin_sessions,
+    "disable_comments": disable_comments,
+    "old_plugins": old_plugins,
+    "non_plugins": lambda wp_path, wp_bin, apply: check_non_plugins(wp_path, wp_bin),
+}
 
 
 # --- text output ----------------------------------------------------------
@@ -601,33 +744,44 @@ def _record_lines(record):
 
 def format_text(report):
     counts = {status: sum(r["status"] == status for r in report["results"]) for status in EXIT_CODES}
-    lines = [f"{report['path']}: {report['status'].upper()} "
+    mode = f" [{report['mode'].upper()}]" if "mode" in report else ""
+    lines = [f"{report['path']}{mode}: {report['status'].upper()} "
              f"({', '.join(f'{n} {status}' for status, n in counts.items())})"]
     for record in report["results"]:
         lines += [""] + _record_lines(record)
+    if report.get("mode") == "dry-run":
+        lines += ["", "Dry run: nothing was changed. Add --apply to execute."]
     return "\n".join(lines)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="WordPress scanner - JSON output")
+    parser = argparse.ArgumentParser(description="WordPress scanner")
     parser.add_argument("-p", "--path", default=os.getcwd(), help="Path to the WordPress installation")
     parser.add_argument("--wp-bin", default="wp", help="wp-cli binary/command to use")
     parser.add_argument("-f", "--format", choices=["text", "json"], default="text", help="Output format (default: text)")
-    parser.add_argument("-c", "--check", default="all",
-                        help="Comma separated checks to run, or all. Available: " + ", ".join(CHECKS))
+    parser.add_argument("-c", "--check", help="Comma separated checks to run, or all (default). Available: " + ", ".join(CHECKS))
+    parser.add_argument("--clean", help="Comma separated clean actions to run, or all. Dry run unless --apply. Available: " + ", ".join(CLEAN))
+    parser.add_argument("--apply", action="store_true", help="Execute the --clean actions (default: dry run)")
     args = parser.parse_args()
 
-    names = list(CHECKS) if args.check == "all" else [n.strip() for n in args.check.split(",") if n.strip()]
-    unknown = [n for n in names if n not in CHECKS]
+    if args.check and args.clean:
+        parser.error("use either --check or --clean")
+    if args.apply and not args.clean:
+        parser.error("--apply needs --clean")
+    registry, selection = (CLEAN, args.clean) if args.clean else (CHECKS, args.check or "all")
+    names = list(registry) if selection == "all" else [n.strip() for n in selection.split(",") if n.strip()]
+    unknown = [n for n in names if n not in registry]
     if unknown:
-        parser.error(f"unknown check(s): {', '.join(unknown)}. Available: {', '.join(CHECKS)}")
+        parser.error(f"unknown name(s): {', '.join(unknown)}. Available: {', '.join(registry)}")
     wp_path = os.path.abspath(args.path)
     if not os.path.isdir(wp_path):
         parser.error(f"not a directory: {wp_path}")
 
-    results = run_checks(names, wp_path, args.wp_bin)
+    results = run_steps(registry, names, wp_path, args.wp_bin, *((args.apply,) if args.clean else ()))
     status = max((r["status"] for r in results), key=EXIT_CODES.get, default="ok")
     report = {"path": wp_path, "status": status, "results": results}
+    if args.clean:
+        report["mode"] = "apply" if args.apply else "dry-run"
     print(format_text(report) if args.format == "text" else json.dumps(report, indent=2))
     return EXIT_CODES[status]
 
