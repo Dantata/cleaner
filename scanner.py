@@ -465,20 +465,20 @@ def check_users(wp_path, wp_bin="wp"):
 
 
 def check_admin_sessions(wp_path, wp_bin="wp"):
-    """One row per session. An administrator without sessions keeps one row without session fields."""
+    """administrators: one row per administrator with a session count.
+    sessions: one row per active session (empty when nobody is logged in)."""
     admins, err = _wp_json(wp_bin, wp_path, "user", "list", "--role=administrator", "--fields=ID,user_login")
     if err:
-        return _record("admin_sessions", [err], sessions=[])
-    rows = []
+        return _record("admin_sessions", [err])
+    administrators, sessions = [], []
     for admin in sorted(admins, key=lambda a: int(a["ID"])):
-        sessions, err = _wp_json(wp_bin, wp_path, "user", "session", "list", str(admin["ID"]))
         who = {"ID": admin["ID"], "user_login": admin.get("user_login")}
-        if err:
-            rows.append({**who, "sessions_error": err})
-        for session in sessions or [{}]:
-            session = {k: v for k, v in session.items() if k != "token"}  # not needed, keep output short
-            rows.append({**who, **session})
-    return _record("admin_sessions", sessions=rows)
+        user_sessions, err = _wp_json(wp_bin, wp_path, "user", "session", "list", str(admin["ID"]))
+        administrators.append({**who, "sessions": len(user_sessions or []), **({"error": err} if err else {})})
+        for session in user_sessions or []:
+            # the token is not needed, leaving it out keeps the output short
+            sessions.append({**who, **{k: v for k, v in session.items() if k != "token"}})
+    return _record("admin_sessions", administrators=administrators, sessions=sessions)
 
 
 DISALLOW_FILE_MODS_RE = re.compile(
