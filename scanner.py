@@ -361,7 +361,7 @@ MAX_SCAN_BYTES = 5 * 1024 * 1024
 
 
 def _grep_php_tree(root, regex):
-    """Matching lines in *.php files below root (bytes regex): [{"file", "line"}]."""
+    """Matching lines in *.php files below root (bytes regex): [{"file", "line", "text"}]."""
     hits = []
     for folder, _dirs, files in os.walk(root):
         for filename in files:
@@ -375,7 +375,8 @@ def _grep_php_tree(root, regex):
                     data = f.read()
             except OSError:
                 continue
-            hits += [{"file": os.path.relpath(path, root), "line": n}
+            hits += [{"file": os.path.relpath(path, root), "line": n,
+                      "text": line.decode("utf-8", "replace").strip()[:200]}
                      for n, line in enumerate(data.splitlines(), 1) if regex.search(line)]
     return hits
 
@@ -414,14 +415,17 @@ def check_auto_updates(wp_path, wp_bin="wp"):
         config_defines = _grep_file(config_path, CONFIG_AUTO_UPDATE_RE)
 
     plugins_dir, err = _wp_path_output(wp_bin, wp_path, "plugin", "path")
-    code_filters = []
+    overrides = []
     if err:
         errors.append(err)
     else:
-        code_filters = _grep_php_tree(os.path.dirname(plugins_dir), AUTO_UPDATE_FILTER_RE)
+        overrides = _grep_php_tree(os.path.dirname(plugins_dir), AUTO_UPDATE_FILTER_RE)
 
-    return _record("auto_updates", errors, options=options or [],
-                   config_defines=config_defines, code_filters=code_filters)
+    return _record("auto_updates", errors,
+                   note="Informational. config_defines: WP_AUTO_UPDATE_* in wp-config.php. "
+                        "auto_update_overrides: PHP code under wp-content that turns automatic "
+                        "updates on or off (add_filter auto_update_*). Check what each line returns.",
+                   options=options or [], config_defines=config_defines, auto_update_overrides=overrides)
 
 
 CORE_FILE_WARNING_RE = re.compile(r"^Warning: (?P<message>File [^:]+): (?P<file>.+)$", re.MULTILINE)
