@@ -203,7 +203,8 @@ def verify_plugins(wp_path, wp_bin="wp"):
     all_plugins, must_use_plugins, list_result = _list_plugins(wp_path, wp_bin)
     if list_result["returncode"] != 0:
         errors.append(f"plugin list failed: {_clean_cli_text(list_result['stderr'])}")
-    verified_plugins = [p for p in all_plugins if p not in skipped_names and p not in failed_plugins]
+    # Only when wp-cli finished (summary line printed). After an abort nothing is known to be verified.
+    verified_plugins = [p for p in all_plugins if p not in skipped_names and p not in failed_plugins] if summary_match else []
 
     if errors or parse_failed:
         status = "error"
