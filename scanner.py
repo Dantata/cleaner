@@ -755,13 +755,24 @@ def format_text(report):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="WordPress scanner")
+    parser = argparse.ArgumentParser(
+        description="WordPress scanner",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""examples:
+  scanner.py -c all -p /path/to/wp                  run all checks
+  scanner.py -c verify_core,non_plugins             run some checks
+  scanner.py --clean all                            dry run of all clean actions
+  scanner.py --clean reinstall_core --apply         execute one clean action
+  scanner.py -c all -f json | jq .                  JSON output""")
     parser.add_argument("-p", "--path", default=os.getcwd(), help="Path to the WordPress installation")
     parser.add_argument("--wp-bin", default="wp", help="wp-cli binary/command to use")
     parser.add_argument("-f", "--format", choices=["text", "json"], default="text", help="Output format (default: text)")
     parser.add_argument("-c", "--check", help="Comma separated checks to run, or all (default). Available: " + ", ".join(CHECKS))
     parser.add_argument("--clean", help="Comma separated clean actions to run, or all. Dry run unless --apply. Available: " + ", ".join(CLEAN))
     parser.add_argument("--apply", action="store_true", help="Execute the --clean actions (default: dry run)")
+    if len(sys.argv) == 1:
+        parser.print_help()
+        return 0
     args = parser.parse_args()
 
     if args.check and args.clean:
