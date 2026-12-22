@@ -468,20 +468,28 @@ def check_users(wp_path, wp_bin="wp"):
     return _record("users", [err] if err else [], administrators=data or [])
 
 
-def check_admin_sessions(wp_path, wp_bin="wp"):
-    """administrators: one row per administrator with a session count.
-    sessions: one row per active session (empty when nobody is logged in)."""
+def _admin_sessions(wp_path, wp_bin):
+    """Returns (administrators, sessions, error). administrators: one row per administrator with
+    a session count. sessions: one row per active session (the token is left out, it is not needed)."""
     admins, err = _wp_json(wp_bin, wp_path, "user", "list", "--role=administrator", "--fields=ID,user_login")
     if err:
-        return _record("admin_sessions", [err])
+        return [], [], err
     administrators, sessions = [], []
     for admin in sorted(admins, key=lambda a: int(a["ID"])):
         who = {"ID": admin["ID"], "user_login": admin.get("user_login")}
         user_sessions, err = _wp_json(wp_bin, wp_path, "user", "session", "list", str(admin["ID"]))
         administrators.append({**who, "sessions": len(user_sessions or []), **({"error": err} if err else {})})
         for session in user_sessions or []:
-            # the token is not needed, leaving it out keeps the output short
             sessions.append({**who, **{k: v for k, v in session.items() if k != "token"}})
+    return administrators, sessions, None
+
+
+def check_admin_sessions(wp_path, wp_bin="wp"):
+    """administrators: one row per administrator with a session count.
+    sessions: one row per active session (empty when nobody is logged in)."""
+    administrators, sessions, err = _admin_sessions(wp_path, wp_bin)
+    if err:
+        return _record("admin_sessions", [err])
     return _record("admin_sessions", administrators=administrators, sessions=sessions)
 
 
@@ -736,11 +744,23 @@ def reinstall_themes(wp_path, wp_bin="wp", apply=False):
 
 
 def destroy_admin_sessions(wp_path, wp_bin="wp", apply=False):
-    admins, err = _wp_json(wp_bin, wp_path, "user", "list", "--role=administrator", "--fields=ID,user_login")
+    """Destroy all sessions of all administrators. The detail column shows the IP address
+    and login time of every session that is (or would be) destroyed."""
+    administrators, sessions, err = _admin_sessions(wp_path, wp_bin)
     if err:
         return _record("destroy_admin_sessions", [err])
-    actions = [_wp_action(wp_path, wp_bin, apply, a["user_login"], "destroy sessions",
-                          "user", "session", "destroy", str(a["ID"]), "--all") for a in admins]
+    actions = []
+    for admin in administrators:
+        own = [s for s in sessions if s["ID"] == admin["ID"]]
+        if not own and "error" not in admin:
+            actions.append(_action(admin["user_login"], "destroy sessions", "skipped", "no active sessions"))
+            continue
+        row = _wp_action(wp_path, wp_bin, apply, admin["user_login"], "destroy sessions",
+                         "user", "session", "destroy", str(admin["ID"]), "--all")
+        if own and row["status"] != "failed":
+            row["detail"] = f"{len(own)} session(s): " + ", ".join(
+                f"{s.get('ip', '?')} ({s.get('login_time', '?')})" for s in own)
+        actions.append(row)
     return _clean_record("destroy_admin_sessions", actions)
 
 
